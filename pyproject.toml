@@ -1,0 +1,23 @@
+[project]
+name = "mixmaker"
+version = "0.1.0"
+description = "Build a YouTube tracklist from a video or audio mix."
+authors = [
+    { name = "Christian  Baun", email = "baunbaun@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.5.5",
+]
+
+[project.scripts]
+mixmaker = "mixmaker.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
