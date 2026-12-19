@@ -40,4 +40,14 @@ Audio: `mp3`, `wav`, `m4a`. Video: `mp4`, `mov`, `mkv`. A video without an audio
 
 Paste the text into the video description. On YouTube, chapters appear when the list starts at `00:00`, has at least three timestamps, and each chapter is at least 10 seconds. The same list works as the tracklist in a Mixcloud description.
 
-Cuts land close to the change, not always on the exact second the new record becomes the one you would name. A break inside a track is not treated as a new track.
+Cuts land close to the change, not always on the exact second the new record becomes the one you would name. The detector listens for a change in timbre and in harmony, on a short window and on a longer one, and it keeps the weaker shifts as well as the obvious ones. Two cuts are kept when they are at least 16 seconds apart. Extra timestamps are expected: missing a change is worse than marking one too many.
+
+## Checking against real mixes
+
+`tests/mixes.json` lists mixes that already have a timed tracklist: where each record starts in the recording. Rekordbox and iTunes exports are listed under `not_timed`, because their time column is the length of the record, not its place in the mix.
+
+The files are long, so the normal test run leaves them out. Score them with:
+
+```bash
+MIXMAKER_BROAD=1 uv run pytest tests/test_broad.py -s
+```

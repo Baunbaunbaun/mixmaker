@@ -1,13 +1,14 @@
 """Find the times where one track takes over from the previous one.
 
-Each second of audio becomes a short timbre signature. A track is a stretch
-where that signature keeps repeating, like ``iiiii`` turning into ``jjjjj``.
+Each second of audio becomes a timbre signature and a harmony signature.
 A change is a moment where the pattern behind it agrees with itself, the
 pattern ahead of it agrees with itself, and the two patterns do not agree
-with each other. A blend often crests twice: once while both tracks still
-sound, and again when the new track has taken over. The cut is placed on
-that later crest. Two funk tracks can share that pattern and still have
-different bass lines, so a bass-line change can mark a track on its own.
+with each other. The same check runs on a short window, a medium window,
+and a long window, because a blend and a hard cut do not show up at the
+same scale. A peak on any of those curves can start a new chapter. Two
+cuts stay at least 16 seconds apart, which is close enough to keep a
+change that sits beside a stronger neighbor. Extra cuts are kept when
+that is what it takes to catch the change.
 """
 
 from __future__ import annotations
@@ -19,8 +20,13 @@ from mixmaker.media import Media
 
 # How much of the repeating pattern to compare on each side of a moment.
 KERNEL_SECONDS = 16
-# Shortest gap between two tracks. A break inside one funk track is shorter.
-MIN_TRACK_SECONDS = 100
+# Short, medium, and long windows. A blend and a hard cut peak on different ones.
+KERNELS = (8, 16, 32)
+# Shortest time between two cuts. A wider gap hid real changes beside a stronger peak.
+MIN_TRACK_SECONDS = 16
+# A chapter longer than this is long enough to hide another track. Verified mixes
+# usually leave about three minutes between tracks, so four minutes gets a second look.
+LONG_CHAPTER_SECONDS = 240
 # Novelty below this is the same pattern continuing, not a new track.
 MINIMUM_NOVELTY = 0.005
 # Cosine distance between the bass notes of the half-minute before a moment
@@ -46,10 +52,13 @@ def boundaries_from_samples(
     kernel_seconds: int = KERNEL_SECONDS,
     min_track_seconds: int = MIN_TRACK_SECONDS,
 ) -> list[float]:
-    signatures = second_signatures(samples, sample_rate)
-    starts = boundaries_from_signatures(signatures, kernel_seconds, min_track_seconds)
-    bass_changes = _bass_change(bass_signatures(samples, sample_rate))
-    return _insert_distant_peaks(starts, bass_changes, min_track_seconds, MINIMUM_BASS_CHANGE)
+    timbre = second_signatures(samples, sample_rate)
+    if len(timbre) == 0:
+        return [0.0]
+    chroma = chroma_signatures(samples, sample_rate)
+    curves = _novelty_curves(timbre) + _novelty_curves(chroma)
+    score = _combined_score(curves)
+    return _peaks_from_score(score, curves, min_track_seconds)
 
 
 def second_signatures(samples: np.ndarray, sample_rate: int, n_bands: int = N_BANDS) -> np.ndarray:
@@ -91,17 +100,30 @@ def second_signatures(samples: np.ndarray, sample_rate: int, n_bands: int = N_BA
     return (sums / np.maximum(norms, 1e-8)).astype(np.float32)
 
 
+def chroma_signatures(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    """One normalized harmony vector per complete second.
+
+    Energy from 80 Hz to 5 kHz is folded into the twelve pitch classes, so a
+    key change shows up when the timbre does not.
+    """
+    return _pitch_signatures(samples, sample_rate, low=80.0, high=5000.0)
+
+
 def bass_signatures(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     """One normalized bass-note vector per complete second.
 
     Only 40–200 Hz is kept, folded into the twelve pitch classes. That is the
     bass line, without the drums and vocals that make two funk tracks look alike.
     """
+    return _pitch_signatures(samples, sample_rate, low=40.0, high=200.0)
+
+
+def _pitch_signatures(samples: np.ndarray, sample_rate: int, low: float, high: float) -> np.ndarray:
     n_seconds = len(samples) // sample_rate
     if n_seconds == 0 or len(samples) < N_FFT:
         return np.zeros((0, 12), dtype=np.float32)
 
-    pitches = _bass_pitch_classes(sample_rate, N_FFT)
+    pitches = _pitch_class_bins(sample_rate, N_FFT, low, high)
     window = np.hanning(N_FFT).astype(np.float32)
     sums = np.zeros((n_seconds, 12), dtype=np.float64)
     counts = np.zeros(n_seconds, dtype=np.float64)
@@ -138,13 +160,72 @@ def bass_signatures(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     return (sums / np.maximum(norms, 1e-8)).astype(np.float32)
 
 
-def _bass_pitch_classes(sample_rate: int, n_fft: int) -> list[np.ndarray]:
+def _pitch_class_bins(sample_rate: int, n_fft: int, low: float, high: float) -> list[np.ndarray]:
     frequencies = np.fft.rfftfreq(n_fft, d=1 / sample_rate)
-    bass = (frequencies >= 40) & (frequencies <= 200)
+    keep = (frequencies >= low) & (frequencies <= high)
     midi = np.zeros(frequencies.shape, dtype=np.int64)
-    midi[bass] = np.round(69 + 12 * np.log2(frequencies[bass] / 440)).astype(np.int64)
+    midi[keep] = np.round(69 + 12 * np.log2(frequencies[keep] / 440)).astype(np.int64)
     classes = midi % 12
-    return [np.flatnonzero(bass & (classes == pitch)) for pitch in range(12)]
+    return [np.flatnonzero(keep & (classes == pitch)) for pitch in range(12)]
+
+
+def _cuts_from_signatures(
+    signatures: np.ndarray,
+    starts: list[float],
+    kernel_seconds: int,
+    min_track_seconds: int,
+    duration: int,
+) -> list[float]:
+    """Add cuts where this signature changes inside a chapter that can hide a track."""
+    interiors = _long_gap_interiors(starts, duration, min_track_seconds)
+    if not interiors or len(signatures) < kernel_seconds * 2 + 1:
+        return starts
+    novelty = _smooth(_pattern_novelty(signatures, kernel_seconds), width=5)
+    return _peaks_from_novelty(novelty, kernel_seconds, min_track_seconds, starts, interiors)
+
+
+def _long_gap_interiors(starts: list[float], duration: int, min_track_seconds: int) -> list[tuple[int, int]]:
+    """Interiors of chapters longer than two minimum tracks.
+
+    A new cut has to sit a full track away from both edges, so a shorter
+    chapter has no room for one.
+    """
+    points = [0.0, *sorted(start for start in starts if start > 0), float(duration)]
+    interiors = []
+    for left, right in zip(points, points[1:]):
+        if right - left <= max(2 * min_track_seconds, LONG_CHAPTER_SECONDS):
+            continue
+        inner_left = int(np.ceil(left + min_track_seconds))
+        inner_right = int(np.floor(right - min_track_seconds))
+        if inner_right > inner_left:
+            interiors.append((inner_left, inner_right))
+    return interiors
+
+
+def _peaks_from_novelty(
+    novelty: np.ndarray,
+    kernel_seconds: int,
+    min_track_seconds: int,
+    starts: list[float],
+    interiors: list[tuple[int, int]],
+) -> list[float]:
+    threshold = _threshold(novelty, kernel_seconds)
+    horizon = min(35, min_track_seconds)
+    found = list(starts)
+    for index in _strongest_first(novelty):
+        if novelty[index] < threshold:
+            break
+        if index < kernel_seconds or index > len(novelty) - kernel_seconds:
+            continue
+        if not any(left <= index <= right for left, right in interiors):
+            continue
+        if not _is_local_peak(novelty, index):
+            continue
+        moment = float(_later_crest(novelty, index, horizon=horizon))
+        if any(abs(moment - earlier) < min_track_seconds for earlier in found):
+            continue
+        found.append(moment)
+    return sorted(found)
 
 
 def _bass_change(signatures: np.ndarray) -> np.ndarray:
@@ -207,7 +288,9 @@ def boundaries_from_signatures(
             continue
         if not _is_local_peak(novelty, index):
             continue
-        moment = float(_later_crest(novelty, index, horizon=min(55, min_track_seconds // 2)))
+        # Look far enough to catch the second crest of a blend, but not past
+        # the shortest track, where the next record would already be starting.
+        moment = float(_later_crest(novelty, index, horizon=min(35, min_track_seconds)))
         if any(abs(moment - earlier) < min_track_seconds for earlier in starts):
             continue
         starts.append(moment)
@@ -238,13 +321,78 @@ def _later_crest(novelty: np.ndarray, peak: int, horizon: int = 55) -> int:
     return later[-1]
 
 
+def _novelty_curves(signatures: np.ndarray) -> list[tuple[int, np.ndarray]]:
+    """Novelty of one signature at each window length, sharing one similarity table."""
+    integral = _similarity_integral(signatures)
+    return [
+        (kernel, _smooth(_novelty_from_integral(integral, kernel), width=5))
+        for kernel in KERNELS
+    ]
+
+
+def _similarity_integral(signatures: np.ndarray) -> np.ndarray:
+    similarity = signatures @ signatures.T
+    return np.pad(similarity, ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+
+
+def _combined_score(curves: list[tuple[int, np.ndarray]]) -> np.ndarray:
+    """Strongest standardized novelty at each second.
+
+    Each curve is centered on its own middle, so a short window and a long
+    window can be compared. The second keeps the highest of those scores.
+    """
+    length = len(curves[0][1])
+    stacked = []
+    for kernel, novelty in curves:
+        scaled = np.zeros(length, dtype=np.float64)
+        valid = novelty[kernel : length - kernel]
+        if len(valid):
+            spread = float(valid.std()) or 1.0
+            scaled[kernel : length - kernel] = (valid - valid.mean()) / spread
+        stacked.append(scaled)
+    return np.max(stacked, axis=0)
+
+
+def _peaks_from_score(
+    score: np.ndarray,
+    curves: list[tuple[int, np.ndarray]],
+    min_track_seconds: int,
+) -> list[float]:
+    """Keep a peak when any window says the pattern changed, strongest first."""
+    starts = [0.0]
+    edge = min(kernel for kernel, _novelty in curves)
+    for index in _strongest_first(score):
+        if score[index] <= 0:
+            break
+        if index < min_track_seconds or index > len(score) - edge:
+            continue
+        if not _peak_on_any_curve(curves, index):
+            continue
+        if any(abs(index - earlier) < min_track_seconds for earlier in starts):
+            continue
+        starts.append(float(index))
+    return sorted(starts)
+
+
+def _peak_on_any_curve(curves: list[tuple[int, np.ndarray]], index: int) -> bool:
+    for kernel, novelty in curves:
+        if index < kernel or index > len(novelty) - kernel:
+            continue
+        if _is_local_peak(novelty, index):
+            return True
+    return False
+
+
 def _pattern_novelty(signatures: np.ndarray, kernel: int) -> np.ndarray:
     """How much the repeating pattern on the left differs from the one on the right."""
-    similarity = signatures @ signatures.T
-    integral = np.pad(similarity, ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
-    novelty = np.zeros(len(signatures), dtype=np.float64)
+    return _novelty_from_integral(_similarity_integral(signatures), kernel)
+
+
+def _novelty_from_integral(integral: np.ndarray, kernel: int) -> np.ndarray:
+    length = integral.shape[0] - 1
+    novelty = np.zeros(length, dtype=np.float64)
     area = float(kernel * kernel)
-    for index in range(kernel, len(signatures) - kernel):
+    for index in range(kernel, length - kernel):
         before_with_before = _window(integral, index - kernel, index, index - kernel, index)
         after_with_after = _window(integral, index, index + kernel, index, index + kernel)
         before_with_after = _window(integral, index - kernel, index, index, index + kernel)

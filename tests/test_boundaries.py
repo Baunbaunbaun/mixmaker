@@ -1,6 +1,12 @@
 import numpy as np
 
-from mixmaker.boundaries import _insert_distant_peaks, _later_crest, boundaries_from_samples
+from mixmaker.boundaries import (
+    _insert_distant_peaks,
+    _later_crest,
+    _long_gap_interiors,
+    _peaks_from_novelty,
+    boundaries_from_samples,
+)
 
 SAMPLE_RATE = 22050
 
@@ -89,6 +95,19 @@ def test_a_single_crest_stays_where_it_is() -> None:
     novelty[28:33] = (0.4, 0.8, 1.0, 0.8, 0.4)
 
     assert _later_crest(novelty, 30) == 30
+
+
+def test_a_harmonic_peak_is_kept_only_inside_a_long_chapter() -> None:
+    novelty = np.zeros(400)
+    novelty[118:123] = (0.01, 0.02, 0.05, 0.02, 0.01)
+    novelty[268:273] = (0.01, 0.02, 0.08, 0.02, 0.01)
+    starts = [0.0, 250.0, 290.0]
+    interiors = _long_gap_interiors(starts, 400, min_track_seconds=30)
+
+    found = _peaks_from_novelty(novelty, kernel_seconds=16, min_track_seconds=30, starts=starts, interiors=interiors)
+
+    assert 120 in [round(start) for start in found]
+    assert 270 not in [round(start) for start in found]
 
 
 def test_a_clip_shorter_than_two_windows_is_one_track() -> None:
