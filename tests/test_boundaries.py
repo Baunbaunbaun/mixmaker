@@ -1,6 +1,7 @@
 import numpy as np
 
 from mixmaker.boundaries import (
+    _chapters_at_least,
     _insert_distant_peaks,
     _later_crest,
     _long_gap_interiors,
@@ -19,6 +20,7 @@ def test_a_change_in_signature_starts_a_new_track() -> None:
         SAMPLE_RATE,
         kernel_seconds=6,
         min_track_seconds=15,
+        chapter_gap_seconds=15,
     )
 
     assert starts[0] == 0.0
@@ -40,6 +42,7 @@ def test_two_signature_changes_become_three_tracks() -> None:
         SAMPLE_RATE,
         kernel_seconds=5,
         min_track_seconds=15,
+        chapter_gap_seconds=15,
     )
 
     assert len(starts) == 3
@@ -53,6 +56,7 @@ def test_one_signature_stays_one_track() -> None:
         SAMPLE_RATE,
         kernel_seconds=6,
         min_track_seconds=15,
+        chapter_gap_seconds=15,
     )
 
     assert starts == [0.0]
@@ -108,6 +112,23 @@ def test_a_harmonic_peak_is_kept_only_inside_a_long_chapter() -> None:
 
     assert 120 in [round(start) for start in found]
     assert 270 not in [round(start) for start in found]
+
+
+def test_chapters_closer_than_a_minute_keep_the_stronger_cut() -> None:
+    score = np.zeros(200)
+    score[40] = 0.4
+    score[80] = 1.0
+    score[110] = 0.6
+
+    assert _chapters_at_least([0.0, 40.0, 80.0, 110.0], score, 60) == [0.0, 80.0]
+
+
+def test_a_cut_inside_the_first_minute_moves_to_one_minute() -> None:
+    score = np.zeros(200)
+    score[50] = 1.0
+    score[140] = 0.8
+
+    assert _chapters_at_least([0.0, 50.0, 140.0], score, 60) == [0.0, 60.0, 140.0]
 
 
 def test_a_clip_shorter_than_two_windows_is_one_track() -> None:

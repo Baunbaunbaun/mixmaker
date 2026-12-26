@@ -5,10 +5,11 @@ A change is a moment where the pattern behind it agrees with itself, the
 pattern ahead of it agrees with itself, and the two patterns do not agree
 with each other. The same check runs on a short window, a medium window,
 and a long window, because a blend and a hard cut do not show up at the
-same scale. A peak on any of those curves can start a new chapter. Two
-cuts stay at least 16 seconds apart, which is close enough to keep a
-change that sits beside a stronger neighbor. Extra cuts are kept when
-that is what it takes to catch the change.
+same scale. A peak on any of those curves can start a new chapter. The
+search keeps candidates at least 16 seconds apart, which is close enough
+to keep a change that sits beside a stronger neighbor. The finished
+chapters are then thinned to at least 60 seconds apart, and the stronger
+cut is the one that stays.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ from mixmaker.media import Media
 KERNEL_SECONDS = 16
 # Short, medium, and long windows. A blend and a hard cut peak on different ones.
 KERNELS = (8, 16, 32)
-# Shortest time between two cuts. A wider gap hid real changes beside a stronger peak.
+# Shortest time between two candidate cuts. A wider gap hid real changes beside a stronger peak.
 MIN_TRACK_SECONDS = 16
+# Shortest time between two finished chapters. Christian rarely starts a new track sooner.
+MIN_CHAPTER_SECONDS = 60
 # A chapter longer than this is long enough to hide another track. Verified mixes
 # usually leave about three minutes between tracks, so four minutes gets a second look.
 LONG_CHAPTER_SECONDS = 240
@@ -51,6 +54,7 @@ def boundaries_from_samples(
     sample_rate: int,
     kernel_seconds: int = KERNEL_SECONDS,
     min_track_seconds: int = MIN_TRACK_SECONDS,
+    chapter_gap_seconds: int = MIN_CHAPTER_SECONDS,
 ) -> list[float]:
     timbre = second_signatures(samples, sample_rate)
     if len(timbre) == 0:
@@ -58,7 +62,8 @@ def boundaries_from_samples(
     chroma = chroma_signatures(samples, sample_rate)
     curves = _novelty_curves(timbre) + _novelty_curves(chroma)
     score = _combined_score(curves)
-    return _peaks_from_score(score, curves, min_track_seconds)
+    candidates = _peaks_from_score(score, curves, min_track_seconds)
+    return _chapters_at_least(candidates, score, chapter_gap_seconds)
 
 
 def second_signatures(samples: np.ndarray, sample_rate: int, n_bands: int = N_BANDS) -> np.ndarray:
@@ -351,6 +356,30 @@ def _combined_score(curves: list[tuple[int, np.ndarray]]) -> np.ndarray:
             scaled[kernel : length - kernel] = (valid - valid.mean()) / spread
         stacked.append(scaled)
     return np.max(stacked, axis=0)
+
+
+def _chapters_at_least(candidates: list[float], score: np.ndarray, gap_seconds: int) -> list[float]:
+    """Keep finished chapters at least gap_seconds apart, strongest cut first.
+
+    A cut that sits inside the first gap is moved to the gap instead of being
+    dropped, so a change just after the start can still be marked. 0:00 always stays.
+    """
+    if gap_seconds <= 0 or len(candidates) <= 1:
+        return list(candidates)
+
+    def strength(moment: float) -> float:
+        if moment <= 0:
+            return float("inf")
+        index = min(len(score) - 1, max(0, int(round(moment))))
+        return float(score[index])
+
+    kept: list[float] = []
+    for moment in sorted(candidates, key=strength, reverse=True):
+        placed = float(gap_seconds) if 0 < moment < gap_seconds else moment
+        if any(abs(placed - earlier) < gap_seconds for earlier in kept):
+            continue
+        kept.append(placed)
+    return sorted(kept)
 
 
 def _peaks_from_score(

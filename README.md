@@ -40,7 +40,7 @@ Audio: `mp3`, `wav`, `m4a`. Video: `mp4`, `mov`, `mkv`. A video without an audio
 
 Paste the text into the video description. On YouTube, chapters appear when the list starts at `00:00`, has at least three timestamps, and each chapter is at least 10 seconds. The same list works as the tracklist in a Mixcloud description.
 
-Cuts land close to the change, not always on the exact second the new record becomes the one you would name. The detector listens for a change in timbre and in harmony, on a short window and on a longer one, and it keeps the weaker shifts as well as the obvious ones. Two cuts are kept when they are at least 16 seconds apart. Extra timestamps are expected: missing a change is worse than marking one too many.
+Cuts land close to the change, not always on the exact second the new record becomes the one you would name. The detector listens for a change in timbre and in harmony, on a short window and on a longer one, and it keeps the weaker shifts as well as the obvious ones. The search keeps candidate cuts that are at least 16 seconds apart. The finished chapters are then kept at least 60 seconds apart, and the stronger cut stays. Extra timestamps are expected: missing a change is worse than marking one too many.
 
 ## Checking against real mixes
 
